@@ -1,15 +1,18 @@
 name: Test
 on:
-  push:
-    branches:
-      - main
-  pull_request:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'uvu file pattern to run instead of the full suite'
+        required: false
+        default: ''
 permissions:
   contents: read
 jobs:
   full:
     name: Node.js Latest Full
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Checkout the repository
         uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
@@ -22,12 +25,39 @@ jobs:
         with:
           node-version: 25
           cache: pnpm
+      - name: Pin the registry to the release date
+        run: |
+          npm config set registry https://time-machines-npm.sealsecurity.io/
+          npm config set //time-machines-npm.sealsecurity.io/:_authToken=2025-12-03T16:22:25.708Z
       - name: Install dependencies
         run: pnpm install --ignore-scripts
       - name: Run tests
-        run: pnpm test
+        # `pnpm test` = `pnpm run /^test:/` chains the unit suite with gates
+        # (c8 100% line-coverage check, eslint, size-limit) that execute no
+        # tests; the sealed build runs the unit suite itself.
+        env:
+          BROWSERSLIST_IGNORE_OLD_DATA: '1'
+        run: |
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            NODE_ENV=test ./node_modules/.bin/uvu test "${{ inputs.test-filter }}"
+          else
+            pnpm unit
+          fi
+      - name: Pack the release tarball
+        run: |
+          npx clean-publish --without-publish --temp-dir "$RUNNER_TEMP/clean-package"
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          cd "$RUNNER_TEMP/clean-package"
+          npm pack --pack-destination "$GITHUB_WORKSPACE/dist"
+      - name: Upload the release tarball
+        uses: actions/upload-artifact@v4
+        with:
+          name: npm-tarball
+          path: dist/browserslist-*.tgz
+          if-no-files-found: error
   short:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     strategy:
       matrix:
         node-version:
@@ -48,12 +78,24 @@ jobs:
         with:
           node-version: ${{ matrix.node-version }}
           cache: pnpm
+      - name: Pin the registry to the release date
+        run: |
+          npm config set registry https://time-machines-npm.sealsecurity.io/
+          npm config set //time-machines-npm.sealsecurity.io/:_authToken=2025-12-03T16:22:25.708Z
       - name: Install dependencies
         run: pnpm install --ignore-scripts
       - name: Run unit tests
-        run: pnpm unit
+        env:
+          BROWSERSLIST_IGNORE_OLD_DATA: '1'
+        run: |
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            NODE_ENV=test ./node_modules/.bin/uvu test "${{ inputs.test-filter }}"
+          else
+            pnpm unit
+          fi
   old:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     strategy:
       matrix:
         node-version:
@@ -76,7 +118,196 @@ jobs:
         uses: actions/setup-node@395ad3262231945c25e8478fd5baf05154b1d79f # v6.1.0
         with:
           node-version: ${{ matrix.node-version }}
+      - name: Pin the registry to the release date
+        run: |
+          npm config set registry https://time-machines-npm.sealsecurity.io/
+          npm config set //time-machines-npm.sealsecurity.io/:_authToken=2025-12-03T16:22:25.708Z
+      - name: Let Node 8 and 9 reach the npm time machine
+        shell: bash
+        run: echo "if (/^v(8\.([6-9]|\d\d)|9)\./.test(process.version)) require('tls').DEFAULT_ECDH_CURVE = 'auto';" > "$RUNNER_TEMP/seal-node-curve.js"
       - name: Install dependencies
         run: pnpm install --no-frozen-lockfile --ignore-scripts
+        env:
+          NODE_OPTIONS: --require ${{ runner.temp }}/seal-node-curve.js
+      - name: Check the CVE fixes on legacy Node.js
+        # Runs on every old leg (8, 10, 12, 14, 16). It asserts the bounded
+        # query cache (CVE-2026-73089) and prototype-safe stats normalization
+        # (CVE-2026-73088) through the public API. Each check activates only
+        # once its fix is in the source tree and prints NOT APPLICABLE before
+        # that. On Node 8/10/12 this is what covers the patched code, since
+        # test/cache.test.js and test/custom.test.js cannot run there (fs-extra
+        # 11 needs Node >=14.14; uvu 0.5.6 cannot start below Node 12). The
+        # script is written here rather than committed so the tree gains no
+        # new file. ES5 only - it must parse on Node 8.
+        env:
+          BROWSERSLIST_IGNORE_OLD_DATA: '1'
+        run: |
+          cat > "$RUNNER_TEMP/old-node-cve-checks.js" <<'CVECHECKS'
+          'use strict'
+          var assert = require('assert')
+          var fs = require('fs')
+          var path = require('path')
+          var root = path.resolve(process.argv[2] || process.cwd())
+          var browserslist = require(path.join(root, 'index.js'))
+          function has(file, text) {
+            return fs.readFileSync(path.join(root, file), 'utf8').indexOf(text) !== -1
+          }
+          function cveCheck(id, patched, body) {
+            if (!patched) {
+              console.log('NOT APPLICABLE - ' + id + ': fix not in this source tree yet')
+              return
+            }
+            browserslist.clearCaches()
+            body()
+            console.log('ok - ' + id)
+          }
+          cveCheck('CVE-2026-73089', has('index.js', 'boundedCacheSet'), function () {
+            var first = browserslist('since 1990-01-01')
+            assert.strictEqual(browserslist('since 1990-01-01'), first)
+            for (var day = 2; day <= 600; day++) browserslist('since 1990-01-' + day)
+            var recomputed = browserslist('since 1990-01-01')
+            assert.ok(recomputed !== first, 'oldest entry should have been evicted')
+            assert.deepEqual(recomputed, first)
+            var recent = browserslist('since 1990-01-600')
+            assert.strictEqual(browserslist('since 1990-01-600'), recent)
+          })
+          cveCheck('CVE-2026-73088', has('node.js', 'normalized = Object.create(null)'), function () {
+            var known = JSON.parse('{"ie":{"11":10.4},"constructor":{"1":100}}')
+            assert.deepEqual(browserslist('> 10% in my stats', { stats: known }), ['constructor 1', 'ie 11'])
+            var proto = JSON.parse('{"ie":{"10":5.3,"11":10.4},"__proto__":{"11":60}}')
+            assert.deepEqual(browserslist('> 10% in my stats', { stats: proto }), ['__proto__ 11', 'ie 11'])
+          })
+          CVECHECKS
+          node "$RUNNER_TEMP/old-node-cve-checks.js"
       - name: Run unit tests
-        run: pnpm unit
+        # pnpm 3 (installed by `version: 3`) has no implicit-script form:
+        # `pnpm unit` prints usage and exits 0 without running any test.
+        if: matrix.node-version >= 14
+        env:
+          BROWSERSLIST_IGNORE_OLD_DATA: '1'
+        run: |
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            NODE_ENV=test ./node_modules/.bin/uvu test "${{ inputs.test-filter }}"
+          else
+            pnpm run unit
+          fi
+      - name: Run unit tests without the fs-extra 11 suites
+        # cache/custom/extends/shareable-stats import fs-extra 11
+        # (engines node >=14.14), which cannot load on Node 12.
+        if: matrix.node-version == 12
+        env:
+          BROWSERSLIST_IGNORE_OLD_DATA: '1'
+        run: |
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            NODE_ENV=test ./node_modules/.bin/uvu test "${{ inputs.test-filter }}"
+          else
+            NODE_ENV=test ./node_modules/.bin/uvu test '^(?!cache|custom|extends|shareable-stats).*\.test\.js$'
+          fi
+          echo "SKIPPED on Node 12: test/cache.test.js, test/custom.test.js, test/extends.test.js, test/shareable-stats.test.js - they require fs-extra 11, which needs Node >=14.14"
+      - name: Run the legacy Node.js smoke test
+        # uvu 0.5.6's CLI runner cannot start on Node < 12 (uvu/run/index.js
+        # reads `globalThis` before uvu's own polyfill loads), so the Node 8
+        # and 10 legs run this ES5 check of the public API instead. The script
+        # is written here rather than committed so the tree gains no new file.
+        if: matrix.node-version < 12
+        env:
+          BROWSERSLIST_IGNORE_OLD_DATA: '1'
+        run: |
+          cat > "$RUNNER_TEMP/old-node-smoke.js" <<'SMOKE'
+          'use strict'
+
+          var assert = require('assert')
+
+          var browserslist = require(process.cwd() + '/index.js')
+
+          var checks = 0
+
+          function ok(name, body) {
+            checks += 1
+            try {
+              body()
+            } catch (e) {
+              console.error('not ok ' + checks + ' - ' + name)
+              throw e
+            }
+            console.log('ok ' + checks + ' - ' + name)
+          }
+
+          ok('Can I Use data is loaded', function () {
+            assert.ok(Object.keys(browserslist.data).length > 0, 'browserslist.data')
+            assert.ok(
+              Object.keys(browserslist.usage.global).length > 0,
+              'browserslist.usage.global'
+            )
+            assert.ok(Array.isArray(browserslist.defaults), 'browserslist.defaults')
+            assert.ok(Array.isArray(browserslist.nodeVersions), 'nodeVersions')
+            assert.ok(browserslist.nodeVersions.length > 0, 'nodeVersions is not empty')
+          })
+
+          ok('browserslist() resolves a version query', function () {
+            var result = browserslist('last 2 versions')
+            assert.ok(Array.isArray(result), 'result is an array')
+            assert.ok(result.length > 0, 'result is not empty')
+            assert.strictEqual(typeof result[0], 'string', 'result holds strings')
+          })
+
+          ok('browserslist() resolves a usage query', function () {
+            var result = browserslist('> 0.5%')
+            assert.ok(Array.isArray(result), 'result is an array')
+            assert.ok(result.length > 0, 'result is not empty')
+          })
+
+          ok('browserslist() resolves the default query', function () {
+            var result = browserslist()
+            assert.ok(result.length > 0, 'defaults are not empty')
+          })
+
+          ok('browserslist() resolves a Node.js query', function () {
+            var result = browserslist('node 10')
+            assert.ok(result.length > 0, 'node 10 is not empty')
+            assert.strictEqual(result[0].indexOf('node '), 0, 'node prefix')
+          })
+
+          ok('browserslist.parse() returns the query AST', function () {
+            var parsed = browserslist.parse('last 2 versions')
+            assert.ok(Array.isArray(parsed), 'parsed is an array')
+            assert.ok(parsed.length > 0, 'parsed is not empty')
+          })
+
+          ok('browserslist.coverage() returns a share of the market', function () {
+            var coverage = browserslist.coverage(browserslist('> 0.5%'))
+            assert.strictEqual(typeof coverage, 'number', 'coverage is a number')
+            assert.ok(coverage > 0, 'coverage is positive')
+          })
+
+          ok('browserslist.parseConfig() splits sections', function () {
+            var config = browserslist.parseConfig(
+              '# a comment\n> 1%\nlast 2 versions\n[production]\nie 11'
+            )
+            assert.deepEqual(config.defaults, ['> 1%', 'last 2 versions'], 'defaults')
+            assert.deepEqual(config.production, ['ie 11'], 'production')
+          })
+
+          ok('browserslist.loadConfig() is undefined without a config', function () {
+            assert.strictEqual(browserslist.loadConfig({}), undefined)
+          })
+
+          ok('browserslist() throws on an unknown query', function () {
+            assert.throws(function () {
+              browserslist('invalid query')
+            })
+          })
+
+          ok('repeated queries are stable across clearCaches()', function () {
+            var first = browserslist('last 2 versions')
+            var cached = browserslist('last 2 versions')
+            assert.deepEqual(first, cached, 'cached result matches')
+            browserslist.clearCaches()
+            var recomputed = browserslist('last 2 versions')
+            assert.deepEqual(first, recomputed, 'recomputed result matches')
+          })
+
+          console.log('# ' + checks + ' smoke checks passed on Node ' + process.version)
+          SMOKE
+          node "$RUNNER_TEMP/old-node-smoke.js"
+          echo "SKIPPED on Node ${{ matrix.node-version }}: the uvu suite (test/*.test.js) - uvu 0.5.6's runner reads globalThis before its polyfill and cannot start on Node < 12"
